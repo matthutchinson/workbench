@@ -165,10 +165,12 @@ function glook {
 
 # git look (see above) with this branch compared to main (unless br is main)
 function glm {
-  if [[ $BR == 'main' ]]; then
+  local branch
+  branch=$(git_current_branch) || return
+  if [[ $branch == 'main' ]]; then
     glook
   else
-    glook "main..$BR"
+    glook "main..$branch"
   fi
 }
 

@@ -16,8 +16,18 @@
 # available (width).
 ################################################################################
 
-# TODO: benchmark, check whats slow, and improve (consider not updating tmux
-# directly, do so in a subshell OR write to file and poll)
+# Collect Git information in a private pseudo-terminal. ZLE publishes the result
+# when it is ready; commands and directory changes invalidate outstanding work.
+# Native zsh modules keep this independent of a plugin manager or background daemon.
+zmodload zsh/datetime
+zmodload zsh/zpty
+
+# Reloading the file must not leave an old worker or descriptor handler behind.
+(( ${+functions[_vcs_stop]} )) && _vcs_stop
+typeset -g _vcs_fd='' _vcs_buffer='' _vcs_pwd='' _vcs_pane=''
+typeset -g _vcs_commit_oid='' _vcs_commit_epoch=''
+typeset -gi _vcs_generation=0
+typeset -gF _vcs_last_refresh=0
 
 if [[ $TMUX ]]; then
   local vcs_direction="right"
@@ -61,82 +71,100 @@ add-zsh-hook precmd margin-set
 # Utilities
 ################################################################################
 
-function git-status-has-copied-files     { grep -m 1 '^\s*C\s\+'  <<< "$1" &> /dev/null }
-function git-status-has-deleted-files    { grep -m 1 '^\s*D\s\+'  <<< "$1" &> /dev/null }
-function git-status-has-modified-files   { grep -m 1 '^\s*[ ,A-Z]\+M\s\+'  <<< "$1" &> /dev/null }
-function git-status-has-renamed-files    { grep -m 1 '^\s*R\s\+'  <<< "$1" &> /dev/null }
-function git-status-has-staged-files     { grep -m 1 '^\s*M \s\+' <<< "$1" &> /dev/null }
-function git-status-has-unstaged-files   { grep -m 1 '^\s*??\s\+' <<< "$1" &> /dev/null }
-function git-status-has-unpushed-changes { grep -m 1 '\s\[ahead\s[0-9]\+\]' <<< "$1" &> /dev/null }
-function sigil-icon                      { local sigil="%{$1%G%} "; echo "$(margin-trim $sigil)" }
-
-function string-pad {
-  # right pad a string ($1) with a number of spaces ($2)
-  local pad_str=$1
-  local pad_count=$2
-
-  while [ $pad_count -gt 0 ]
-  do
-    pad_str+=" "
-    ((pad_count--))
-  done
-
-  echo $pad_str
-}
+# The porcelain XY columns are parsed once per collection, not by a grep process
+# for every icon. "unstaged" retains the existing untracked-file icon's meaning.
+function git-status-has-copied-files     { [[ ${user_data[copied]} == true ]] }
+function git-status-has-deleted-files    { [[ ${user_data[deleted]} == true ]] }
+function git-status-has-modified-files   { [[ ${user_data[modified]} == true ]] }
+function git-status-has-renamed-files    { [[ ${user_data[renamed]} == true ]] }
+function git-status-has-staged-files     { [[ ${user_data[staged]} == true ]] }
+function git-status-has-unstaged-files   { [[ ${user_data[untracked]} == true ]] }
+function git-status-has-unpushed-changes { [[ ${user_data[ahead]} == true ]] }
+function sigil-icon { print -r -- "%${MARGIN}(l..%{$1%G%} )" }
 
 function git-status-fetch {
-  # fetch git status (if not already fetched)
-  if (( ! ${+user_data[git_status]} )); then
-    user_data[git_status]="$(git status --porcelain --ignore-submodules --find-renames --branch)"
-    local status_lines="$(echo "$user_data[git_status]" | wc -l)"
-    # first line is branch info
-    if [[ $status_lines -gt 1 ]]; then
-      user_data[has_status]=true
-    else
-      user_data[has_status]=false
+  (( ${+user_data[git_status]} )) && return
+  user_data[git_status]="$(command git --no-optional-locks status --porcelain --ignore-submodules --find-renames --branch 2>/dev/null)"
+  user_data[has_status]=false
+  local line xy
+  for line in "${(@f)user_data[git_status]}"; do
+    if [[ $line == '## '* ]]; then
+      [[ $line == *'[ahead '* ]] && user_data[ahead]=true
+      continue
     fi
-  fi
+    [[ -z $line ]] && continue
+    user_data[has_status]=true
+    xy=${line[1,2]}
+    if [[ $xy == '??' ]]; then
+      user_data[untracked]=true
+      continue
+    fi
+    [[ $xy == *C* ]] && user_data[copied]=true
+    [[ $xy == *D* ]] && user_data[deleted]=true
+    [[ $xy[2] == M || $xy == *U* || $xy == AA || $xy == DD ]] && user_data[modified]=true
+    [[ $xy == *R* ]] && user_data[renamed]=true
+    [[ $xy[1] != ' ' ]] && user_data[staged]=true
+  done
 }
 
 function git-fetch-commit-time {
-  # time since last local commit (short-handed, e.g 1d, 4h, 3m)
-  if (( ! ${+user_data[git_time]} )); then
-    user_data[git_time]="$(git log 2>/dev/null --format='%cr' -n1 | sed 's/\([0-9]*\) \([ywdhms]\).*/\1\2/')"
+  # Cache the timestamp by commit, not its age: the age still advances at each
+  # refresh. These two cache values travel back from the worker to its parent.
+  local revision=${hook_com[revision_orig]}
+  [[ -z $revision ]] && return
+  if [[ $_vcs_commit_oid != $revision || $_vcs_commit_epoch != <-> ]]; then
+    _vcs_commit_epoch=$(command git log -1 --format=%ct "$revision" 2>/dev/null)
+    _vcs_commit_oid=$revision
+  fi
+  [[ $_vcs_commit_epoch == <-> ]] || return
+  local -i age=$(( EPOCHSECONDS - _vcs_commit_epoch ))
+  (( age < 0 )) && age=0
+  if (( age < 60 )); then
+    user_data[git_time]="${age}s"
+  elif (( age < 3600 )); then
+    user_data[git_time]="$(( age / 60 ))m"
+  elif (( age < 86400 )); then
+    user_data[git_time]="$(( age / 3600 ))h"
+  elif (( age < 604800 )); then
+    user_data[git_time]="$(( age / 86400 ))d"
+  elif (( age < 2592000 )); then
+    user_data[git_time]="$(( age / 604800 ))w"
+  elif (( age < 31536000 )); then
+    user_data[git_time]="$(( age / 2592000 ))mo"
+  else
+    user_data[git_time]="$(( age / 31536000 ))y"
   fi
 }
 
 function tmux-format-status {
-  # format colours as tmux status bar colours, assumes %{%K{}%F{}%} is used and
-  # removes escaping around dividers and margin trims
-  local formatted=$(echo $1 | sed 's/%{%K{\([0-9]*\)}%F{\([0-9]*\)}%}/#[bg=colour\1,fg=colour\2]/g
-                                   s/%{%f%k%}/#[default]/g
-                                   s/%[0-9]*(l\.\.\([^)]*\))/\1/g
-                                   s/%{\(.\)%G%}/\1/g')
-
-  # right pad status to max length (left_status_pad) (prevents shifting center status)
-  local raw_status=$(echo $formatted | sed 's/#\[[^]]*\]//g')
-  echo "$(string-pad "$formatted" $(($left_status_pad - ${#raw_status})))"
-}
-
-function tmux-set-status {
-  # set tmux status bar (location e.g. status-left, string)
-  tmux set-window-option "$1" "$2" > /dev/null
-}
-
-function tmux-update-status {
-  # appends $1 to tmux status bar if present, otherwise reset to default status
-  local status_location="status-left"
-  local default_status=$(tmux show -vg "$status_location")
-
-  if [[ $1 ]]; then
-    local new_status=$(tmux-format-status $1)
-    # 1 char removed from default status, to adjust for initial divider
-    tmux-set-status $status_location "${default_status%?}${new_status}"
-  else
-    # right pad default status
-    local padded_status=$(string-pad "$default_status" $(($left_status_pad-1)))
-    tmux-set-status $status_location "$padded_status"
-  fi
+  emulate -L zsh
+  local formatted=$1 raw_status regex MATCH
+  local -a match mbegin mend
+  # Protect escaped, literal percent signs before translating prompt escapes.
+  # Git refs cannot contain this control character, so it cannot collide.
+  formatted=${formatted//'%%'/$'\x1f'}
+  regex='%\{%K\{([0-9]+)\}%F\{([0-9]+)\}%\}'
+  while [[ $formatted =~ $regex ]]; do
+    formatted=${formatted/"$MATCH"/"#[bg=colour${match[1]},fg=colour${match[2]}]"}
+  done
+  formatted=${formatted//'%{%f%k%}'/'#[default]'}
+  regex='%[0-9]+\(l\.\.([^)]*)\)'
+  while [[ $formatted =~ $regex ]]; do
+    formatted=${formatted/"$MATCH"/"${match[1]}"}
+  done
+  regex='%\{([^}]*)%G%\}'
+  while [[ $formatted =~ $regex ]]; do
+    formatted=${formatted/"$MATCH"/"${match[1]}"}
+  done
+  formatted=${formatted//$'\x1f'/'%'}
+  raw_status=$formatted
+  regex='#\[[^]]*\]'
+  while [[ $raw_status =~ $regex ]]; do
+    raw_status=${raw_status/"$MATCH"/}
+  done
+  local -i padding=$(( left_status_pad - ${#raw_status} ))
+  (( padding < 0 )) && padding=0
+  printf '%s%*s' "$formatted" "$padding" ''
 }
 
 function build-segments {
@@ -146,6 +174,8 @@ function build-segments {
     # colours
     local branch_bg=000
     local branch_fg=015
+    user_data[branch_bg]=$branch_bg
+    user_data[branch_fg]=$branch_fg
     local revision_bg=008
     local revision_fg=015
     local changes_bg=015
@@ -272,9 +302,8 @@ function +vi-git-branch {
 
   local segment=""
 
-  # export branch name as $BR for other scripts
+  # Display state is asynchronous; commands must resolve their own branch.
   local branch=$hook_com[branch_orig]
-  export BR=$branch
 
   # truncate long branch names
   local branch_limit=20
@@ -284,12 +313,15 @@ function +vi-git-branch {
     branch="${branch[0,(( $branch_limit-1 ))]}…"
   fi
 
+  # A ref name is data, not a zsh prompt escape (e.g. a branch named %F{red}).
+  branch=${branch//\%/%%}
+
   if [[ ! -z ${user_data[git_time]} ]]; then
     segment+=" $user_data[git_time]"
   fi
 
   if git-status-has-unpushed-changes "${user_data[git_status]}"; then
-    branch_icon="%{%K{$branch_bg}%F{001}%}${branch_icon}%{%K{$branch_bg}%F{$branch_fg}%}"
+    branch_icon="%{%K{${user_data[branch_bg]}}%F{001}%}${branch_icon}%{%K{${user_data[branch_bg]}}%F{${user_data[branch_fg]}}%}"
   fi
 
   segment+=" ${branch_icon} ${branch} "
@@ -379,13 +411,84 @@ function +vi-git-unstaged-files {
   hook_com[unstaged]+="$reset"
 }
 
-function update-vcs-info {
-  vcs_info
+function _vcs_stop {
+  if [[ -n $_vcs_fd ]]; then
+    zle -F "$_vcs_fd" 2>/dev/null
+    zpty -d workbench-vcs 2>/dev/null
+  fi
+  _vcs_fd=''
+  _vcs_buffer=''
+}
 
-  if [[ $TMUX ]]; then
-    # update tmux with VCS info (and unset var, so it won't appear in RPROMPT)
-    tmux-update-status ${vcs_info_msg_0_}
-    unset vcs_info_msg_0_
+function _vcs_invalidate {
+  (( ++_vcs_generation ))
+  _vcs_stop
+  _vcs_last_refresh=0
+  vcs_info_msg_0_=''
+}
+
+function _vcs_collect {
+  # This runs in the zpty child, never in the foreground prompt. No optional
+  # index writes/locks, stdout chatter, eval, or tmux mutations in this process.
+  export GIT_OPTIONAL_LOCKS=0
+  vcs_info
+  # Quote PWD to transport even a directory containing a newline through a PTY.
+  # NUL framing keeps empty fields and shell metacharacters unambiguous.
+  print -rn -- "$_vcs_generation"$'\0'"${(q)PWD}"$'\0'"$_vcs_commit_oid"$'\0'"$_vcs_commit_epoch"$'\0'"${vcs_info_msg_0_}"$'\0'
+}
+
+function _vcs_ready {
+  [[ $1 == $_vcs_fd ]] || return
+  local chunk
+  # Never use a blocking read-until-pattern in a ZLE callback: PTY output may
+  # arrive in fragments. Only consume the bytes that are already available.
+  while zpty -rt workbench-vcs chunk; do
+    _vcs_buffer+=$chunk
+  done
+  local -a fields=("${(@0)_vcs_buffer}")
+  if (( $#fields < 6 )) || [[ $_vcs_buffer != *$'\0' ]]; then
+    if (( ${#_vcs_buffer} > 65536 )) || [[ -n $2 ]] || ! zpty -t workbench-vcs; then
+      _vcs_stop
+    fi
+    return
+  fi
+  local pane=$_vcs_pane
+  _vcs_stop
+  (( $#fields == 6 )) || return
+  [[ $fields[1] == $_vcs_generation && ${(Q)fields[2]} == $PWD ]] || return
+  [[ $pane == ${TMUX_PANE-} ]] || return
+  _vcs_commit_oid=$fields[3]
+  _vcs_commit_epoch=$fields[4]
+  _vcs_last_refresh=$EPOCHREALTIME
+  if [[ -n $TMUX && -n $pane ]]; then
+    local segment=''
+    [[ -n $fields[5] ]] && segment=$(tmux-format-status "$fields[5]")
+    # The theme expands the active pane's value. A late result for an inactive
+    # pane cannot overwrite another pane/window/session's Git information.
+    command tmux set-option -p -t "$pane" @workbench_vcs "$segment" 2>/dev/null
+    vcs_info_msg_0_=''
+  else
+    vcs_info_msg_0_=$fields[5]
+    zle reset-prompt 2>/dev/null
+  fi
+  return 0
+}
+
+function update-vcs-info {
+  # Repeated redraws coalesce; blank Enter presses can reuse a recent result.
+  if [[ -n $_vcs_fd ]]; then
+    [[ $_vcs_pwd == $PWD ]] && return
+    _vcs_invalidate
+  fi
+  if [[ $_vcs_pwd == $PWD ]] && (( EPOCHREALTIME - _vcs_last_refresh < 1 )); then
+    return
+  fi
+  _vcs_pwd=$PWD
+  _vcs_pane=${TMUX_PANE-}
+  _vcs_buffer=''
+  if zpty -b workbench-vcs '_vcs_collect 2>/dev/null'; then
+    _vcs_fd=$REPLY
+    zle -F "$_vcs_fd" _vcs_ready
   fi
 }
 
@@ -434,6 +537,9 @@ if hash git >/dev/null 2>&1; then
                                                git-unstaged-files
   fi
 
-  # build and update on precmd
+  # No outstanding result may survive a command, directory change, or reload.
+  add-zsh-hook preexec _vcs_invalidate
+  add-zsh-hook chpwd _vcs_invalidate
+  add-zsh-hook zshexit _vcs_stop
   add-zsh-hook precmd update-vcs-info
 fi

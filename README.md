@@ -23,6 +23,45 @@ The `tmux/` directory contains various segments for my tmux status bar, and a cu
 
 ![tmux theme status bar screenshot](https://raw.githubusercontent.com/matthutchinson/workbench/main/tmux/themeshot.png)
 
+### Git prompt
+
+Git information is collected asynchronously using zsh's built-in `zpty` and ZLE
+modules. The prompt remains editable while status is loading. A new command,
+directory change, shell reload or exit disposes of outstanding work; results are
+accepted only for the request and directory that produced them. Redraws coalesce,
+and blank Enter presses reuse results for up to one second.
+
+The collector does not take optional Git index locks. It parses status once with
+zsh builtins and caches the last commit's timestamp until HEAD changes (the age
+still advances). `worldpath` is cached per working directory, including across
+async prompt redraws. There are no new packages or daemons to install.
+
+Tmux uses the active pane's `@workbench_vcs` option rather than a session-wide Git
+status. Focusing a pane no longer launches a shell/Git scan. After updating these
+files, **open a new shell and reload tmux** with `tmux source-file ~/.tmux.conf`
+in each existing session (this also clears the old session-local status override).
+An existing shell can instead run `source ~/.zshrc`. The old pane-focus script is
+a no-op compatibility shim for servers that have not reloaded yet.
+
+Display data is not a command API: `gg` and `glm` resolve the current branch when
+invoked, rather than using a cached `$BR`. They refuse detached HEADs instead of
+operating on an old branch.
+
+Run regression tests (Python standard library, zsh and Git; tmux tests run on a
+private test server):
+
+```sh
+python3 -B -m unittest discover -s tests -v
+```
+
+Measure foreground latency and time until the result is ready from any Git
+checkout. An optional second argument selects an older `vcs_info` file for a
+before/after comparison; the benchmark does not change branches or live tmux:
+
+```sh
+zsh -f /path/to/workbench/tests/benchmark_git_prompt.zsh 10
+```
+
 ### Disclaimer
 
 I change and commit to this toolbox regularly.  In some rare occasions it might

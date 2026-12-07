@@ -22,11 +22,23 @@ alias gup='git upstream'
 alias gdm='git diff main | sed -E "s#areas/core/(.*)/##g" | vim -'
 alias gs='scmpuff_status'
 
+# Clear the previous alias when reloading an already-running shell.
+unalias gg 2>/dev/null
 if [[ $HOSTNAME =~ ^dagobah ]]; then
   alias gg='git pull'
 else
-  alias gg='git pull origin $BR'
+  function gg {
+    local branch
+    branch=$(git_current_branch) || return
+    command git pull origin "$branch" "$@"
+  }
 fi
+
+# Commands must not use a branch cached by the asynchronous prompt. Fail closed
+# outside a repository or on a detached HEAD, rather than pulling another branch.
+function git_current_branch {
+  command git symbolic-ref --quiet --short HEAD
+}
 
 # GitHub CLI - https://cli.github.com
 alias gpr='gh pr create'

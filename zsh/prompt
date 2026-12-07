@@ -90,15 +90,32 @@ RPROMPT+='$(vi_mode_prompt_info)'
 # path: use worldpath style in specified dirs, truncated path elsewhere
 WORLDPATH_DIRS=("$HOME/src" "$HOME/world")
 
+typeset -g _prompt_path_pwd='' _prompt_path_text=''
+function _prompt_update_path {
+  setopt localoptions extendedglob
+  if [[ $_prompt_path_pwd != $PWD ]]; then
+    _prompt_path_pwd=$PWD
+    _prompt_path_text=''
+    local dir output
+    for dir in "${WORLDPATH_DIRS[@]}"; do
+      if [[ $PWD == "$dir" || $PWD == "$dir/"* ]]; then
+        if output=$(command worldpath 2>/dev/null); then
+          _prompt_path_text=${output//$'\e'\[[0-9\;]##m/}
+        fi
+        break
+      fi
+    done
+    [[ -n $_prompt_path_text ]] || _prompt_path_text=$(print -P "%50[<…]%~%<<")
+  fi
+}
+
+# Update the cache in the parent shell: command substitutions in RPROMPT run in
+# subshells, so caching only inside current_prompt_path would be thrown away.
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd _prompt_update_path
 function current_prompt_path {
-  for dir in "${WORLDPATH_DIRS[@]}"; do
-    if [[ $PWD = $dir* ]]; then
-      # remove any colour codes
-      worldpath | sed "s/\x1b\[[0-9;]*m//g"
-      return
-    fi
-  done
-  print -P "%50[<…]%~%<<"
+  _prompt_update_path
+  print -r -- "$_prompt_path_text"
 }
 
 RPROMPT+='%{%K{235}%F{243}%} '
