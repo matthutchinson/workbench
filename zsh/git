@@ -4,8 +4,11 @@
 # scmpuff - https://github.com/mroth/scmpuff
 ################################################################################
 
-if hash scmpuff >/dev/null 2>&1; then
-  eval "$(scmpuff init -s --aliases=false)"
+if [[ $HOSTNAME =~ ^dagobah ]]; then
+  if hash scmpuff >/dev/null 2>&1; then
+    eval "$(scmpuff init -s --aliases=false)"
+    alias gs='scmpuff_status'
+  fi
 fi
 
 ################################################################################
@@ -20,7 +23,6 @@ alias grm='git rebase $(git_main_branch) -i'
 alias gca='git amend'
 alias gup='git upstream'
 alias gdm='git diff main | sed -E "s#areas/core/(.*)/##g" | vim -'
-alias gs='scmpuff_status'
 
 # Clear the previous alias when reloading an already-running shell.
 unalias gg 2>/dev/null
