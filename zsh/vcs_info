@@ -496,7 +496,7 @@ function update-vcs-info {
 # VCS info config
 ################################################################################
 
-if hash git >/dev/null 2>&1; then
+if (( $+commands[git] )); then
   # load vcs_info function
   type vcs_info > /dev/null 2>&1 || autoload -Uz vcs_info
 

@@ -7,6 +7,8 @@
 if [[ $HOSTNAME == dagobah* ]] && (( $+commands[scmpuff] )); then
   eval "$(scmpuff init -s --aliases=false)"
   alias gs='scmpuff_status'
+else
+  alias gs='git status'
 fi
 
 ################################################################################

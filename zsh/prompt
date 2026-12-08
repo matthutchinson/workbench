@@ -123,6 +123,6 @@ RPROMPT+='$(current_prompt_path) '
 RPROMPT+='%{%f%k%}'
 
 # show vcs info (see ~/.zsh/vcs_info.zsh)
-if hash git >/dev/null 2>&1; then
+if (( $+commands[git] )); then
   RPROMPT+='${vcs_info_msg_0_}'
 fi
