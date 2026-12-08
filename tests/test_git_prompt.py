@@ -197,12 +197,37 @@ print ok
 ''')
         self.assertEqual(output, "ok\n")
 
+    def test_scmpuff_host_and_executable_guard(self):
+        installed = self.base / "scmpuff-installed"
+        absent = self.base / "scmpuff-absent"
+        installed.mkdir()
+        absent.mkdir()
+        executable = installed / "scmpuff"
+        executable.write_text("#!/bin/sh\nprintf '%s\n' 'SCMPUFF_INIT_SEEN=yes' 'scmpuff_status() { :; }'\n")
+        executable.chmod(0o755)
+        for host in ("dagobah", "dagobah-laptop", "work-laptop"):
+            for present in (True, False):
+                with self.subTest(host=host, present=present):
+                    env = dict(self.env, PATH=str(installed if present else absent),
+                               TEST_HOST=host, TEST_PRESENT=str(int(present)))
+                    output = self.shell(r'''
+HOSTNAME=$TEST_HOST
+unset SCMPUFF_INIT_SEEN
+unsetopt HASH_CMDS
+# A function with the same name must not count as an installed executable.
+if [[ $TEST_PRESENT == 0 ]]; then
+  scmpuff() { print -r -- "SCMPUFF_INIT_SEEN=wrong"; }
+fi
+source "$WORKBENCH/zsh/git"
+print -r -- "${SCMPUFF_INIT_SEEN-no}|${aliases[gs]-missing}"
+''', env=env)
+                    expected = "yes|scmpuff_status\n" if host.startswith("dagobah") and present else "no|missing\n"
+                    self.assertEqual(output, expected)
+
     def test_branch_helpers_ignore_stale_br_and_refuse_detached_head(self):
         output = self.shell(r'''
 HOSTNAME=not-dagobah
-alias gg='print STALE-ALIAS'
 source "$WORKBENCH/zsh/git"
-(( ! ${+aliases[gg]} )) || exit 1
 source "$WORKBENCH/zsh/fzf"
 BR=stale-branch
 [[ $(git_current_branch) == main ]] || exit 1

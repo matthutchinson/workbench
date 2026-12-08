@@ -40,8 +40,9 @@ Tmux uses the active pane's `@workbench_vcs` option rather than a session-wide G
 status. Focusing a pane no longer launches a shell/Git scan. After updating these
 files, **open a new shell and reload tmux** with `tmux source-file ~/.tmux.conf`
 in each existing session (this also clears the old session-local status override).
-An existing shell can instead run `source ~/.zshrc`. The old pane-focus script is
-a no-op compatibility shim for servers that have not reloaded yet.
+If an older tmux server still has the removed pane-focus hook registered, run
+`tmux set-hook -gu pane-focus-in` once before reloading. Removing its config line
+does not unregister a hook in a running server.
 
 Display data is not a command API: `gg` and `glm` resolve the current branch when
 invoked, rather than using a cached `$BR`. They refuse detached HEADs instead of

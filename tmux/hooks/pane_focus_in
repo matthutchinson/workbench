@@ -1,6 +1,0 @@
-#!/usr/bin/env zsh
-
-# Compatibility for tmux servers that have not reloaded tmux.conf yet.
-# Git status now lives in each pane's @workbench_vcs option; the theme selects
-# the active pane automatically. The new config removes this hook entirely.
-exit 0

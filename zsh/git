@@ -4,11 +4,9 @@
 # scmpuff - https://github.com/mroth/scmpuff
 ################################################################################
 
-if [[ $HOSTNAME =~ ^dagobah ]]; then
-  if hash scmpuff >/dev/null 2>&1; then
-    eval "$(scmpuff init -s --aliases=false)"
-    alias gs='scmpuff_status'
-  fi
+if [[ $HOSTNAME == dagobah* ]] && (( $+commands[scmpuff] )); then
+  eval "$(scmpuff init -s --aliases=false)"
+  alias gs='scmpuff_status'
 fi
 
 ################################################################################
