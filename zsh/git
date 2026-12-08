@@ -24,8 +24,6 @@ alias gca='git amend'
 alias gup='git upstream'
 alias gdm='git diff main | sed -E "s#areas/core/(.*)/##g" | vim -'
 
-# Clear the previous alias when reloading an already-running shell.
-unalias gg 2>/dev/null
 if [[ $HOSTNAME =~ ^dagobah ]]; then
   alias gg='git pull'
 else
