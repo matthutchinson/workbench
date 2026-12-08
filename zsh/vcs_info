@@ -99,9 +99,13 @@ function git-status-fetch {
       user_data[untracked]=true
       continue
     fi
+    if [[ $xy == *U* || $xy == AA || $xy == DD ]]; then
+      user_data[conflicted]=true
+      continue
+    fi
     [[ $xy == *C* ]] && user_data[copied]=true
     [[ $xy == *D* ]] && user_data[deleted]=true
-    [[ $xy[2] == M || $xy == *U* || $xy == AA || $xy == DD ]] && user_data[modified]=true
+    [[ $xy[2] == M ]] && user_data[modified]=true
     [[ $xy == *R* ]] && user_data[renamed]=true
     [[ $xy[1] != ' ' ]] && user_data[staged]=true
   done
@@ -188,7 +192,10 @@ function build-segments {
 
     # fetch status and color the changes segment bg/fg
     git-status-fetch
-    if git-status-has-unstaged-files "${user_data[git_status]}"; then
+    if [[ ${user_data[conflicted]} == true ]]; then
+      changes_bg=001
+      changes_fg=015
+    elif git-status-has-unstaged-files "${user_data[git_status]}"; then
       changes_bg=004
       changes_fg=000
     elif git-status-has-modified-files "${user_data[git_status]}"; then
@@ -203,7 +210,7 @@ function build-segments {
       local divider="%{$left_divider%G%}"
       # revision
       user_data[divider_rev]="%{%K{$revision_bg}%F{$action_fg}%}${divider}"
-      user_data[actions_rev]=${user_data[divider_rev]}
+      user_data[actions_rev]="%{%K{$revision_bg}%F{$action_bg}%}${divider}"
       user_data[changes_rev]="%{%K{$revision_bg}%F{$changes_bg}%}${divider}"
       user_data[rev_start]="%{%K{$revision_bg}%F{$revision_fg}%}"
       # branch
@@ -372,6 +379,10 @@ function +vi-git-copied-files {
       hook_com[staged]+=${user_data[divider_stg]}
     fi
     hook_com[staged]+="${user_data[changes_stg]} "
+  fi
+
+  if [[ ${user_data[conflicted]} == true ]]; then
+    hook_com[staged]+="$(sigil-icon '!')"
   fi
 
   if git-status-has-copied-files "${user_data[git_status]}"; then

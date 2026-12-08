@@ -36,10 +36,17 @@ zsh builtins and caches the last commit's timestamp until HEAD changes (the age
 still advances). `worldpath` is cached per working directory, including across
 async prompt redraws. There are no new packages or daemons to install.
 
+Unresolved conflicts appear as a white `!` in a red changes segment, taking
+priority over the normal staged, modified and untracked colours. Other files
+still keep their indicators; resolving and staging the conflict restores the
+normal staged indicator and colour.
+
 Tmux uses the active pane's `@workbench_vcs` option rather than a session-wide Git
 status. Focusing a pane no longer launches a shell/Git scan. After updating these
 files, **open a new shell and reload tmux** with `tmux source-file ~/.tmux.conf`
 in each existing session (this also clears the old session-local status override).
+Replace or restart older shell panes when their jobs allow: an old in-memory
+prompt can otherwise recreate its session-wide override after the reload.
 If an older tmux server still has the removed pane-focus hook registered, run
 `tmux set-hook -gu pane-focus-in` once before reloading. Removing its config line
 does not unregister a hook in a running server.

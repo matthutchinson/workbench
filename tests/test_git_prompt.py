@@ -7,6 +7,7 @@ change the real checkout, or connect to the user's tmux server.
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shutil
 import signal
@@ -71,11 +72,20 @@ class GitPromptTests(unittest.TestCase):
         cls.temp.cleanup()
 
     @classmethod
-    def git(cls, *args):
+    def git(cls, *args, data=None):
         return subprocess.run([GIT, *args], cwd=cls.repo, env=cls.env, check=True,
-                              capture_output=True, text=True).stdout.strip()
+                              input=data, capture_output=True, text=True).stdout.strip()
 
     def setUp(self):
+        self.reset_repository()
+
+    def reset_repository(self):
+        for name in ("rebase-merge", "MERGE_HEAD", "MERGE_MSG"):
+            path = self.repo / ".git" / name
+            if path.is_dir():
+                shutil.rmtree(path)
+            elif path.exists():
+                path.unlink()
         self.git("reset", "--hard", "origin/main")
         self.git("clean", "-fd")
         self.git("switch", "--quiet", "main")
@@ -86,6 +96,61 @@ class GitPromptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(result.stderr, "", result.stderr)
         return result.stdout
+
+    def operation_fixture(self, operation):
+        # Model paused operations without rewriting or creating any commits.
+        metadata = self.repo / ".git"
+        if operation == "rebase":
+            head = self.git("rev-parse", "HEAD")
+            self.git("switch", "--quiet", "--detach", head)
+            directory = metadata / "rebase-merge"
+            directory.mkdir()
+            for name, value in {"interactive": "", "head-name": "refs/heads/main\n",
+                                "onto": head + "\n", "orig-head": head + "\n",
+                                "done": "", "git-rebase-todo": ""}.items():
+                (directory / name).write_text(value)
+        else:
+            self.assertEqual(operation, "merge")
+            (metadata / "MERGE_HEAD").write_text(self.git("rev-parse", "HEAD~1") + "\n")
+            (metadata / "MERGE_MSG").write_text("Merge fixture\n")
+
+    def conflict_fixture(self, code):
+        stages = {"DD": [1], "AU": [2], "UD": [1, 2], "UA": [3],
+                  "DU": [1, 3], "AA": [2, 3], "UU": [1, 2, 3]}[code]
+        blobs = [self.git("hash-object", "-w", "--stdin", data=text + "\n")
+                 for text in ("base", "ours", "theirs")]
+        index = "0 " + "0" * 40 + "\tREADME.md\n"
+        index += "".join(f"100644 {blobs[stage-1]} {stage}\tREADME.md\n" for stage in stages)
+        self.git("update-index", "--index-info", data=index)
+        (self.repo / "README.md").write_text("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> incoming\n")
+        self.assertIn(f"{code} README.md", self.git("status", "--porcelain").splitlines())
+
+    def tmux_cells(self):
+        # Select tmux formatting without publishing anything to a tmux server.
+        output = self.shell('vcs_info; tmux-format-status "$vcs_info_msg_0_"',
+                            env=dict(self.env, TMUX="fixture-only"))
+        foreground, background = 238, 233
+        cells = []
+        for token in re.split(r"(#\[[^]]*\])", output):
+            if token.startswith("#["):
+                for setting in token[2:-1].split(","):
+                    if setting == "default":
+                        foreground, background = 238, 233
+                    elif setting.startswith("fg=colour"):
+                        foreground = int(setting[9:])
+                    elif setting.startswith("bg=colour"):
+                        background = int(setting[9:])
+            else:
+                cells.extend((character, foreground, background) for character in token)
+        return cells
+
+    def assert_tmux_joins(self, cells):
+        # The session segment immediately before Git uses background colour234.
+        previous_background = 234
+        for character, foreground, background in cells:
+            if character == "":
+                self.assertEqual(foreground, previous_background, cells)
+            previous_background = background
 
     def test_clean_dirty_staged_untracked_and_rename(self):
         clean = self.shell('collect; print -r -- "$vcs_info_msg_0_"')
@@ -104,6 +169,38 @@ class GitPromptTests(unittest.TestCase):
         renamed = self.shell('collect; print -r -- "$vcs_info_msg_0_"')
         self.assertIn("→", renamed)
         self.assertIn("", renamed)
+
+    def test_clean_operation_separators_match_preceding_segment(self):
+        for operation, icon in (("rebase", "⤵"), ("merge", "⇓")):
+            with self.subTest(operation=operation):
+                self.reset_repository()
+                self.operation_fixture(operation)
+                cells = self.tmux_cells()
+                self.assertIn(icon, [character for character, _, _ in cells])
+                self.assert_tmux_joins(cells)
+
+    def test_all_conflicts_take_priority_over_untracked_files(self):
+        self.operation_fixture("rebase")
+        (self.repo / "untracked.txt").write_text("new\n")
+        for code in ("DD", "AU", "UD", "UA", "DU", "AA", "UU"):
+            with self.subTest(code=code):
+                self.conflict_fixture(code)
+                cells = self.tmux_cells()
+                self.assertEqual([cell for cell in cells if cell[0] == "!"], [("!", 15, 1)])
+                self.assertIn(("", 15, 1), cells)
+                self.assertFalse(any(character in ("", "", "✘") for character, _, _ in cells))
+                self.assert_tmux_joins(cells)
+
+    def test_resolving_merge_conflict_restores_staged_indicator(self):
+        self.operation_fixture("merge")
+        self.conflict_fixture("UU")
+        self.assertIn(("!", 15, 1), self.tmux_cells())
+        (self.repo / "README.md").write_text("resolved\n")
+        self.git("add", "README.md")
+        cells = self.tmux_cells()
+        self.assertNotIn("!", [character for character, _, _ in cells])
+        self.assertIn(("", 0, 137), cells)
+        self.assert_tmux_joins(cells)
 
     def test_outside_repo_and_unborn_branch(self):
         outside = self.base / "outside"
@@ -221,7 +318,7 @@ fi
 source "$WORKBENCH/zsh/git"
 print -r -- "${SCMPUFF_INIT_SEEN-no}|${aliases[gs]-missing}"
 ''', env=env)
-                    expected = "yes|scmpuff_status\n" if host.startswith("dagobah") and present else "no|missing\n"
+                    expected = "yes|scmpuff_status\n" if host.startswith("dagobah") and present else "no|git status\n"
                     self.assertEqual(output, expected)
 
     def test_branch_helpers_ignore_stale_br_and_refuse_detached_head(self):
