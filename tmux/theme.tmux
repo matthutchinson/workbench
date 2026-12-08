@@ -12,7 +12,9 @@ set -g pane-active-border-style "fg=colour238"
 set -g status on
 set -g status-interval 5
 set -g status-justify "centre"
-set -g status-left "#[bg=colour236,fg=colour007] #H #[bg=colour234,fg=colour236]#[fg=colour245] #S #[default]#[bg=colour233,fg=colour234]"
+# Clear the old hook's session-local override when reloading an existing session, if there is one
+if-shell -F '#{session_id}' 'set-option -u status-left'
+set -g status-left "#[bg=colour236,fg=colour007] #H #[bg=colour234,fg=colour236]#[fg=colour245] #S #[default]#[bg=colour233,fg=colour234]#{?@workbench_vcs,,}#{@workbench_vcs}"
 set -g status-right "#(~/.tmux/segments/combined)#[fg=colour213,bg=colour016] %H:%M"
 
 # center window status

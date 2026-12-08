@@ -4,8 +4,11 @@
 # scmpuff - https://github.com/mroth/scmpuff
 ################################################################################
 
-if hash scmpuff >/dev/null 2>&1; then
+if [[ $HOSTNAME == dagobah* ]] && (( $+commands[scmpuff] )); then
   eval "$(scmpuff init -s --aliases=false)"
+  alias gs='scmpuff_status'
+else
+  alias gs='git status'
 fi
 
 ################################################################################
@@ -20,13 +23,22 @@ alias grm='git rebase $(git_main_branch) -i'
 alias gca='git amend'
 alias gup='git upstream'
 alias gdm='git diff main | sed -E "s#areas/core/(.*)/##g" | vim -'
-alias gs='scmpuff_status'
 
 if [[ $HOSTNAME =~ ^dagobah ]]; then
   alias gg='git pull'
 else
-  alias gg='git pull origin $BR'
+  function gg {
+    local branch
+    branch=$(git_current_branch) || return
+    command git pull origin "$branch" "$@"
+  }
 fi
+
+# Commands must not use a branch cached by the asynchronous prompt. Fail closed
+# outside a repository or on a detached HEAD, rather than pulling another branch.
+function git_current_branch {
+  command git symbolic-ref --quiet --short HEAD
+}
 
 # GitHub CLI - https://cli.github.com
 alias gpr='gh pr create'
