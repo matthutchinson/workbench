@@ -2,9 +2,6 @@
 tap "puma/puma"
 tap 'dirk/quickhook'
 
-# https://wezfurlong.org/wezterm
-cask "wezterm"
-
 # https://ghostty.org
 cask "ghostty"
 
@@ -97,11 +94,6 @@ brew "irssi"
 brew "heroku"
 brew "mise"
 brew "rom-tools"
-
-# AI
-brew "opencode"
-brew "llama.cpp" # local llms
-brew "hf" # hugging face
 
 # git
 brew "git"
