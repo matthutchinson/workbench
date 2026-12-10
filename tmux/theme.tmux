@@ -19,5 +19,6 @@ set -g status-right "#(~/.tmux/segments/combined)#[fg=colour213,bg=colour016] %H
 
 # center window status
 setw -g window-status-separator ""
+setw -g window-status-current-style "default"
 setw -g window-status-format "#[bg=colour233,fg=colour238] #I #[fg=colour244]#W  #[default]"
 setw -g window-status-current-format "#[bg=colour233,fg=colour008]#[bg=colour008,fg=colour255] #W #[bg=colour233,fg=colour008]#[default]"
