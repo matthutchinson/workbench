@@ -51,6 +51,15 @@ If an older tmux server still has the removed pane-focus hook registered, run
 `tmux set-hook -gu pane-focus-in` once before reloading. Removing its config line
 does not unregister a hook in a running server.
 
+If publishing Git status to tmux fails, the prompt shows the actual error and
+suggests `tmux-repair-socket`. Identical failures are reported once until a
+successful update. Run the helper manually in the affected shell: it validates
+the original server PID, preserves any replacement socket (printing its access
+command), and uses `SIGUSR1` to recreate the original socket without restarting
+sessions. It verifies the server and pane before reporting recovery. It refuses
+non-socket paths, symlinks, and missing parent directories. To load this update
+in an existing shell, run `source ~/.zsh/vcs_info`; new shells load it automatically.
+
 Display data is not a command API: `gg` and `glm` resolve the current branch when
 invoked, rather than using a cached `$BR`. They refuse detached HEADs instead of
 operating on an old branch.

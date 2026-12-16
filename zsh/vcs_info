@@ -26,6 +26,7 @@ zmodload zsh/zpty
 (( ${+functions[_vcs_stop]} )) && _vcs_stop
 typeset -g _vcs_fd='' _vcs_buffer='' _vcs_pwd='' _vcs_pane=''
 typeset -g _vcs_commit_oid='' _vcs_commit_epoch=''
+typeset -g _vcs_tmux_error=''
 typeset -gi _vcs_generation=0
 typeset -gF _vcs_last_refresh=0
 
@@ -448,6 +449,75 @@ function _vcs_collect {
   print -rn -- "$_vcs_generation"$'\0'"${(q)PWD}"$'\0'"$_vcs_commit_oid"$'\0'"$_vcs_commit_epoch"$'\0'"${vcs_info_msg_0_}"$'\0'
 }
 
+# Manual recovery only: a prompt refresh must never move sockets or signal a
+# server. Parse TMUX from the right because the socket path may contain commas.
+function tmux-repair-socket {
+  emulate -L zsh
+  local context=${TMUX%,*}
+  local server_pid=${context##*,} socket=${context%,*}
+  if [[ $TMUX != *,<->,<-> || $socket != /* || $TMUX_PANE != %<-> ]] || (( server_pid <= 1 )); then
+    print -u2 -- 'tmux-repair-socket: run this from a shell inside tmux (invalid TMUX/TMUX_PANE).'
+    return 1
+  fi
+
+  # Never send SIGUSR1 to a dead/reused PID belonging to a different program.
+  local process
+  process=$(command ps -p "$server_pid" -o uid= -o comm=) || {
+    print -u2 -- "tmux-repair-socket: original server PID $server_pid is no longer running."
+    return 1
+  }
+  local -a identity=(${=process})
+  if [[ $identity[1] != $EUID || ! ( ${identity[2]:t} == tmux || "$identity[2] $identity[3]" == 'tmux: server' ) ]]; then
+    print -u2 -- "tmux-repair-socket: refusing to signal PID $server_pid; it is not your tmux server."
+    return 1
+  fi
+  if [[ ! -d ${socket:h} || -L $socket || ( -e $socket && ( ! -S $socket || ! -O $socket ) ) ]]; then
+    print -u2 -- "tmux-repair-socket: refusing unsafe socket path or missing parent directory: $socket"
+    return 1
+  fi
+
+  local actual_pid
+  actual_pid=$(command tmux -N -S "$socket" display-message -p '#{pid}' 2>/dev/null)
+  if [[ $actual_pid == $server_pid ]]; then
+    print -r -- "tmux-repair-socket: socket already reaches server $server_pid; no repair needed."
+    return 0
+  fi
+
+  if [[ -S $socket ]]; then
+    local backup_dir
+    backup_dir=$(command mktemp -d "${socket:h}/tmux-recovery.XXXXXXXX") || return 1
+    command mv -- "$socket" "$backup_dir/socket" || return 1
+    # Keep a replacement server reachable, including if recovery later fails.
+    print -r -- "Preserved existing socket at: $backup_dir/socket"
+    print -r -- "Access it with: tmux -S ${(q)backup_dir}/socket attach"
+  fi
+  kill -USR1 "$server_pid" || return 1
+
+  local recovered attempt
+  for attempt in {1..50}; do
+    recovered=$(command tmux -N -S "$socket" display-message -p -t "$TMUX_PANE" '#{pid}:#{pane_id}' 2>/dev/null)
+    if [[ $recovered == "$server_pid:$TMUX_PANE" ]]; then
+      print -r -- "Restored tmux server $server_pid, pane $TMUX_PANE. No sessions restarted."
+      _vcs_invalidate
+      return 0
+    fi
+    command sleep 0.05
+  done
+  print -u2 -- "tmux-repair-socket: could not verify server $server_pid and pane $TMUX_PANE at $socket."
+  print -u2 -- 'Any preserved socket is still at the path printed above; no server was killed.'
+  return 1
+}
+
+function _vcs_warn_tmux {
+  # Show each distinct failure once; successful publication re-arms the warning.
+  [[ $1 == $_vcs_tmux_error ]] && return 0
+  _vcs_tmux_error=$1
+  local message="[git status] tmux update failed: $1"$'\n'
+  message+='If the socket is missing or replaced, run: tmux-repair-socket'
+  # ZLE's message area preserves any command the user is currently typing.
+  zle -M "$message" 2>/dev/null || print -ru2 -- "$message"
+}
+
 function _vcs_ready {
   [[ $1 == $_vcs_fd ]] || return
   local chunk
@@ -476,7 +546,13 @@ function _vcs_ready {
     [[ -n $fields[5] ]] && segment=$(tmux-format-status "$fields[5]")
     # The theme expands the active pane's value. A late result for an inactive
     # pane cannot overwrite another pane/window/session's Git information.
-    command tmux set-option -p -t "$pane" @workbench_vcs "$segment" 2>/dev/null
+    local error socket=${${TMUX%,*}%,*}
+    if error=$(command tmux -N -S "$socket" set-option -p -t "$pane" @workbench_vcs "$segment" 2>&1); then
+      _vcs_tmux_error=''
+    else
+      local exit_code=$?
+      _vcs_warn_tmux "${error:-tmux exited with status $exit_code}"
+    fi
     vcs_info_msg_0_=''
   else
     vcs_info_msg_0_=$fields[5]

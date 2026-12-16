@@ -90,12 +90,40 @@ class GitPromptTests(unittest.TestCase):
         self.git("clean", "-fd")
         self.git("switch", "--quiet", "main")
 
-    def shell(self, script, *, cwd=None, env=None):
+    def shell_result(self, script, *, cwd=None, env=None):
         result = subprocess.run([ZSH, "-dfc", PRELUDE + script], cwd=cwd or self.repo,
                                 env=env or self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        return result
+
+    def shell(self, script, *, cwd=None, env=None):
+        result = self.shell_result(script, cwd=cwd, env=env)
         self.assertEqual(result.stderr, "", result.stderr)
         return result.stdout
+
+    def start_tmux(self, socket=None):
+        if not shutil.which("tmux"):
+            self.skipTest("tmux not installed")
+        if socket is None:
+            # Keep recovery paths below macOS's Unix socket path length limit.
+            directory = tempfile.TemporaryDirectory(prefix="wb-tmux-", dir="/tmp")
+            self.addCleanup(directory.cleanup)
+            socket = Path(directory.name) / "space, comma.sock"
+        def tmux(*args, socket_override=None):
+            return subprocess.run(["tmux", "-S", str(socket_override or socket), *args],
+                                  check=True, env=self.env, capture_output=True,
+                                  text=True, timeout=5).stdout.strip()
+        tmux("-f", "/dev/null", "new-session", "-d", "-s", "prompt-test", "sleep 60")
+        pid = int(tmux("display-message", "-p", "#{pid}"))
+        # Socket paths move during recovery. Signal only this test-owned PID,
+        # rather than following a path that might now reach the other fixture.
+        def cleanup():
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        self.addCleanup(cleanup)
+        return socket, pid, tmux
 
     def operation_fixture(self, operation):
         # Model paused operations without rewriting or creating any commits.
@@ -419,11 +447,117 @@ done
             subprocess.run(["tmux", "-S", socket, "kill-server"], env=self.env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    def test_tmux_publish_error_is_visible_deduplicated_and_rearmed(self):
+        socket, server_pid, tmux = self.start_tmux()
+        pane = tmux("display-message", "-p", "#{pane_id}")
+        env = dict(self.env, TMUX=f"{socket},{server_pid},0", TMUX_PANE="%9999", VALID_PANE=pane)
+        result = self.shell_result(r'''
+collect
+collect
+TMUX_PANE=%9998
+collect
+TMUX_PANE=$VALID_PANE
+collect
+TMUX_PANE=%9999
+collect
+''', env=env)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.count("no such pane: %9999"), 2)
+        self.assertEqual(result.stderr.count("no such pane: %9998"), 1)
+        self.assertEqual(result.stderr.count("run: tmux-repair-socket"), 3)
+        self.assertIn("main", tmux("show-options", "-pv", "-t", pane, "@workbench_vcs"))
+
+    def test_tmux_repair_recreates_missing_socket(self):
+        socket, server_pid, tmux = self.start_tmux()
+        pane = tmux("display-message", "-p", "#{pane_id}")
+        env = dict(self.env, TMUX=f"{socket},{server_pid},0", TMUX_PANE=pane)
+        socket.unlink()
+        output = self.shell('tmux-repair-socket || exit; collect', env=env)
+        self.assertIn(f"Restored tmux server {server_pid}, pane {pane}", output)
+        self.assertEqual(tmux("display-message", "-p", "#{pid}"), str(server_pid))
+        self.assertIn("main", tmux("show-options", "-pv", "-t", pane, "@workbench_vcs"))
+
+    def test_tmux_repair_preserves_replacement_server(self):
+        socket, original_pid, tmux = self.start_tmux()
+        pane = tmux("display-message", "-p", "#{pane_id}")
+        env = dict(self.env, TMUX=f"{socket},{original_pid},0", TMUX_PANE=pane)
+        socket.unlink()
+        _, replacement_pid, _ = self.start_tmux(socket)
+        tmux("set-option", "-p", "-t", pane, "@workbench_vcs", "REPLACEMENT")
+        output = self.shell('tmux-repair-socket || exit; collect', env=env)
+        backup = Path(next(line.removeprefix("Preserved existing socket at: ")
+                           for line in output.splitlines()
+                           if line.startswith("Preserved existing socket at: ")))
+        self.assertEqual(tmux("display-message", "-p", "#{pid}"), str(original_pid))
+        self.assertEqual(tmux("display-message", "-p", "#{pid}", socket_override=backup), str(replacement_pid))
+        self.assertEqual(tmux("show-options", "-pv", "-t", pane, "@workbench_vcs",
+                              socket_override=backup), "REPLACEMENT")
+        self.assertIn("main", tmux("show-options", "-pv", "-t", pane, "@workbench_vcs"))
+        self.assertIn("Access it with: tmux -S ", output)
+
+    def test_tmux_repair_is_noop_for_healthy_connection(self):
+        socket, server_pid, tmux = self.start_tmux()
+        pane = tmux("display-message", "-p", "#{pane_id}")
+        env = dict(self.env, TMUX=f"{socket},{server_pid},0", TMUX_PANE=pane)
+        inode = socket.stat().st_ino
+        output = self.shell('tmux-repair-socket', env=env)
+        self.assertIn("no repair needed", output)
+        self.assertEqual(socket.stat().st_ino, inode)
+        self.assertEqual(list(socket.parent.glob("tmux-recovery.*")), [])
+
+    def test_tmux_repair_refuses_invalid_context_and_unrelated_process(self):
+        for context in ("", "/tmp/test,invalid,0", "/tmp/test,0,0", "/tmp/test,1,0", "relative,123,0"):
+            with self.subTest(context=context):
+                result = self.shell_result('tmux-repair-socket && exit 1; print refused',
+                                           env=dict(self.env, TMUX=context, TMUX_PANE="%0"))
+                self.assertIn("invalid TMUX/TMUX_PANE", result.stderr)
+                self.assertEqual(result.stdout, "refused\n")
+        child = subprocess.Popen(["sleep", "60"])
+        try:
+            result = self.shell_result('tmux-repair-socket && exit 1; print refused',
+                                       env=dict(self.env, TMUX=f"/tmp/test,{child.pid},0", TMUX_PANE="%0"))
+            self.assertIn("refusing to signal", result.stderr)
+            self.assertIsNone(child.poll())
+        finally:
+            child.terminate()
+            child.wait(timeout=5)
+
+    def test_tmux_repair_refuses_file_symlink_and_missing_parent(self):
+        socket, server_pid, tmux = self.start_tmux()
+        pane = tmux("display-message", "-p", "#{pane_id}")
+        env = dict(self.env, TMUX=f"{socket},{server_pid},0", TMUX_PANE=pane)
+        parked = socket.with_name("original.sock")
+        socket.rename(parked)
+        socket.write_text("do not move me")
+        result = self.shell_result('tmux-repair-socket && exit 1; print refused', env=env)
+        self.assertIn("refusing unsafe socket path", result.stderr)
+        self.assertEqual(socket.read_text(), "do not move me")
+        socket.unlink()
+        socket.symlink_to(parked)
+        result = self.shell_result('tmux-repair-socket && exit 1; print refused', env=env)
+        self.assertIn("refusing unsafe socket path", result.stderr)
+        self.assertTrue(socket.is_symlink())
+        self.assertEqual(tmux("display-message", "-p", "#{pid}", socket_override=parked), str(server_pid))
+        missing = socket.parent / "missing" / "socket"
+        result = self.shell_result('tmux-repair-socket && exit 1; print refused',
+                                   env=dict(env, TMUX=f"{missing},{server_pid},0"))
+        self.assertIn("missing parent directory", result.stderr)
+        self.assertFalse(missing.parent.exists())
+
     def test_actual_zle_refresh_preserves_typed_input(self):
+        self.check_zle_refresh()
+
+    def test_actual_zle_tmux_warning_preserves_typed_input(self):
+        self.check_zle_refresh(tmux_error=True)
+
+    def check_zle_refresh(self, *, tmux_error=False):
+        env = dict(self.env, TERM="xterm-256color")
+        if tmux_error:
+            env.update(TMUX=f"{self.base}/absent.sock,123,0", TMUX_PANE="%0")
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(self.repo)
-            os.execvpe(ZSH, [ZSH, "-dfi"], dict(self.env, TERM="xterm-256color"))
+            os.execvpe(ZSH, [ZSH, "-dfi"], env)
         received = b""
         def wait_for(needle, timeout=5):
             nonlocal received
@@ -432,7 +566,9 @@ done
                 ready, _, _ = select.select([fd], [], [], 0.1)
                 if ready:
                     received += os.read(fd, 65536)
-                    if needle in received:
+                    # ZLE clears its warning area before command output.
+                    visible = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", received)
+                    if needle in visible:
                         return
             self.fail(f"did not see {needle!r}: {received[-3000:]!r}")
         try:
@@ -447,7 +583,7 @@ done
             wait_for(b"READY> ")
             received = b""
             os.write(fd, b"printf 'INPUT-PRESERVED\\n'")
-            wait_for(b"ASYNC-DONE")
+            wait_for(b"run: tmux-repair-socket" if tmux_error else b"ASYNC-DONE")
             os.write(fd, b"\n")
             wait_for(b"\r\nINPUT-PRESERVED\r\n")
         finally:
