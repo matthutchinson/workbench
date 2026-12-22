@@ -129,5 +129,3 @@
 [shop-world "stale-pr-cutoff"]
 	main = 1793557982
 [filter "lfs"]
-	clean = git-lfs clean -- %f
-	smudge = git-lfs smudge -- %f
